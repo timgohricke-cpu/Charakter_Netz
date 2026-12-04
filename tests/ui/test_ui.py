@@ -861,6 +861,236 @@ def main():
                       [n['kind'] for n in nb] == ['guess', 'note', 'decision', 'note'] and [n['body'] for n in nb][:2] == ['eins', 'zwei'] and len(nb[2]['body']) == 280, nb)
             ctx.close()
 
+        # ================= 14. Orte (seit 2.12) =================
+        def places(mobile):
+            tag = 'Handy' if mobile else 'Desktop'; W = 375 if mobile else 1200
+            ctx = context(**MOBILE) if mobile else context(); pg = page(ctx)
+            fits = lambda: pg.evaluate('document.documentElement.scrollWidth') <= W
+            loc_ids = lambda: pg.evaluate("Object.fromEntries(window.__db.characters.filter(c => c.board_id === '%s').map(c => [c.id, c.location_id || null]))" % BID)
+            ptr = {'n': 0}
+            def tap_node(cid):
+                """Kreis echt anklicken/antippen (falls er frei liegt), sonst per Tastatur"""
+                bb = pg.locator(f'.node[data-char="{cid}"] .node-bg').bounding_box()
+                x, y = bb['x'] + bb['width'] / 2, bb['y'] + bb['height'] / 2
+                free = pg.evaluate(f"(() => {{ const e = document.elementFromPoint({x}, {y}); return !!(e && e.closest('.node[data-char=\"{cid}\"]')); }})()")
+                if free:
+                    ptr['n'] += 1
+                    if mobile: pg.touchscreen.tap(x, y)
+                    else: pg.mouse.click(x, y)
+                else:
+                    pg.evaluate(f"document.querySelector('.node[data-char=\"{cid}\"]').dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }}))")
+                pg.wait_for_timeout(150)
+            def tap_el(sel):
+                bb = pg.locator(sel).bounding_box(); x, y = bb['x'] + bb['width'] / 2, bb['y'] + bb['height'] / 2
+                if mobile: pg.touchscreen.tap(x, y)
+                else: pg.mouse.click(x, y)
+                pg.wait_for_timeout(300)
+            pg.goto(U + f'#/b/{BID}/netz'); pg.wait_for_timeout(800)
+            pg.locator('button:has-text("Alles zeigen")').click(); pg.wait_for_timeout(200)
+            cls_before = pg.locator('.node[data-char="c1"]').get_attribute('class')
+            check(f'Orte {tag}: Knopf „📍 Neuer Ort“ im Netz', pg.locator('.toolbar .loc-btn').count() == 1)
+            pg.locator('.toolbar .loc-btn').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Wählen-Modus mit Leiste (Weiter/Abbrechen), andere Werkzeuge ausgeblendet',
+                  pg.locator('.loc-bar .loc-next').count() == 1 and pg.locator('.loc-bar .loc-cancel').count() == 1 and pg.locator('.toolbar button:has-text("Charakter")').count() == 0
+                  and 'Ort' in pg.inner_text('.hint') and fits())
+            for cid in ['c1', 'c2', 'c3', 'c4', 'c3']:  # c3 zweimal -> wieder heraus
+                tap_node(cid)
+            check(f'Orte {tag}: Klick wählt, erneuter Klick nimmt wieder heraus', pg.locator('.node.loc-pick').count() == 3
+                  and sorted(pg.evaluate("[...document.querySelectorAll('.node.loc-pick')].map(n => n.dataset.char)")) == ['c1', 'c2', 'c4']
+                  and '3 gewählt' in pg.inner_text('.loc-bar') and pg.locator('.modal').count() == 0)
+            check(f'Orte {tag}: Kreise echt angeklickt/angetippt', ptr['n'] >= 2, ptr)
+            pg.screenshot(path=os.path.join(OUT, f'orte_waehlen_{tag.lower()}.png'))
+            pg.locator('.loc-bar .loc-next').click(); pg.wait_for_timeout(400)
+            check(f'Orte {tag}: Dialog „Neuer Ort“ mit den 3 Charakteren', pg.locator('.modal h2').inner_text() == '📍 Neuer Ort' and pg.locator('.modal .loc-members-list .tag').count() == 3
+                  and 'Position auf der Karte' in pg.inner_text('.modal .loc-save') and fits())
+            pg.locator('.modal .loc-save').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: ohne Namen nicht weiter', pg.locator('.modal h2').count() == 1 and pg.evaluate('window.__db.locations.length') == 0)
+            pg.locator('.modal input.loc-name').fill('  Hafen 港  ')
+            pg.locator('.modal .loc-save').click(); pg.wait_for_timeout(700)
+            check(f'Orte {tag}: weiter zur Weltkarte zum Platzieren', 'karte' in pg.evaluate('location.hash') and pg.locator('.banner.loc-place').count() == 1
+                  and 'Hafen 港' in pg.inner_text('.banner.loc-place') and pg.evaluate('window.__db.locations.length') == 0)
+            cv = pg.locator('.canvas').bounding_box(); cx, cy = cv['x'] + cv['width'] / 2, cv['y'] + cv['height'] / 2
+            if mobile: pg.touchscreen.tap(cx, cy)
+            else: pg.mouse.click(cx, cy)
+            pg.wait_for_timeout(700)
+            locs = pg.evaluate('window.__db.locations')
+            L = locs[0]['id'] if locs else None
+            check(f'Orte {tag}: Ort mit Name und Kartenposition gespeichert', len(locs) == 1 and locs[0]['name'] == 'Hafen 港' and locs[0]['board_id'] == BID
+                  and 0 < locs[0]['map_x'] < 1 and 0 < locs[0]['map_y'] < 1, locs)
+            ids = loc_ids()
+            check(f'Orte {tag}: Charaktere zugeordnet (nur die gewählten)', ids['c1'] == L and ids['c2'] == L and ids['c4'] == L and ids['c3'] is None and ids['c0'] is None, ids)
+            check(f'Orte {tag}: eigene Kartenposition der Mitglieder bleibt gespeichert', pg.evaluate("window.__db.characters.find(c => c.id === 'c1').map_x") is not None)
+            check(f'Orte {tag}: Karte zeigt einen Punkt mit Anzahl 3, Mitglieder nicht einzeln', pg.locator('.loc-pin').count() == 1 and pg.inner_text('.loc-pin .loc-num') == '3'
+                  and pg.locator('.pin:not(.loc-pin)').count() == 2 and pg.locator('.pin[data-char="c1"]').count() == 0)
+            pg.locator('.toolbar button:has-text("Alles zeigen")').click(); pg.wait_for_timeout(300)
+            vis = lambda: pg.evaluate("getComputedStyle(document.querySelector('.loc-fan')).visibility")
+            check(f'Orte {tag}: nach dem Speichern ist der neue Ort aufgefächert', vis() == 'visible' and 'open' in pg.locator('.loc-pin').get_attribute('class'))
+            cv = pg.locator('.canvas').bounding_box()
+            (pg.touchscreen.tap if mobile else pg.mouse.click)(cv['x'] + 12, cv['y'] + cv['height'] - 12); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Tippen auf die freie Karte schließt ihn, Mitglieder verborgen', vis() == 'hidden' and pg.locator('.modal').count() == 0)
+            if not mobile:
+                pg.locator('.loc-dot').hover(); pg.wait_for_timeout(300)
+                op = pg.evaluate("[...document.querySelectorAll('.loc-member')].map(m => parseFloat(getComputedStyle(m).opacity))")
+                check('Orte Desktop: Darüberfahren fächert die 3 Mitglieder halbdurchsichtig auf', vis() == 'visible' and len(op) == 3 and all(0.2 < o < 0.7 for o in op), op)
+                geo = pg.evaluate("""(() => { const d = document.querySelector('.loc-dot').getBoundingClientRect(); const ms = [...document.querySelectorAll('.loc-member .pin-dot')].map(m => m.getBoundingClientRect());
+                    return { sep: ms.every(m => !(m.x < d.right && d.x < m.right && m.y < d.bottom && d.y < m.bottom)),
+                             apart: ms.every((a, i) => ms.every((b, j) => i >= j || !(a.x + 2 < b.right && b.x + 2 < a.right && a.y + 2 < b.bottom && b.y + 2 < a.bottom))) }; })()""")
+                check('Orte Desktop: Mitglieder um den Punkt, ohne sich zu überdecken', geo['sep'] and geo['apart'], geo)
+                ov = pg.evaluate("(() => { const n = document.querySelector('.loc-pin .loc-name').getBoundingClientRect(); return [...document.querySelectorAll('.loc-member')].filter(m => { const r = m.querySelector('.pin-dot').getBoundingClientRect(); return r.x < n.right && n.x < r.right && r.y < n.bottom && n.y < r.bottom; }).length; })()")
+                check('Orte Desktop: Ortsname überdeckt beim Auffächern kein Mitglied', ov == 0, ov)
+                pg.screenshot(path=os.path.join(OUT, 'orte_karte_hover_desktop.png'))
+                m = pg.locator('.loc-member[data-char="c2"] .pin-dot').bounding_box()
+                pg.mouse.move(m['x'] + m['width'] / 2, m['y'] + m['height'] / 2, steps=6); pg.wait_for_timeout(250)
+                check('Orte Desktop: Weg zum Mitglied hält den Fächer offen, Mitglied wird deutlicher', vis() == 'visible'
+                      and pg.evaluate("parseFloat(getComputedStyle(document.querySelector('.loc-member[data-char=\"c2\"]')).opacity)") > 0.8)
+                pg.mouse.down(); pg.mouse.up(); pg.wait_for_timeout(400)
+                check('Orte Desktop: Klick auf Mitglied öffnet dessen Infokarte', pg.locator('.modal h2').inner_text() == 'Charakter' and 'Figur 2' in pg.inner_text('.modal')
+                      and 'Hafen 港' in pg.inner_text('.modal .loc-tag'))
+                pg.keyboard.press('Escape'); pg.mouse.move(5, 300); pg.wait_for_timeout(250)
+                check('Orte Desktop: Maus weg -> wieder nur der Punkt (Klick hält den Fächer nicht offen)', vis() == 'hidden')
+                pg.locator('.loc-pin').focus(); pg.keyboard.press('Tab'); pg.keyboard.press('Shift+Tab'); pg.wait_for_timeout(200)
+                check('Orte Desktop: Tastatur-Fokus fächert auf', vis() == 'visible')
+                pg.keyboard.press('Enter'); pg.wait_for_timeout(300)
+                check('Orte Desktop: Enter öffnet den Ort', pg.locator('.modal h2').inner_text() == 'Ort')
+                pg.keyboard.press('Escape'); pg.evaluate('document.activeElement.blur()'); pg.wait_for_timeout(200)
+                tap_el('.loc-dot')
+            else:
+                tap_el('.loc-dot')
+                check('Orte Handy: erstes Antippen fächert auf (ohne Dialog)', vis() == 'visible' and pg.locator('.modal').count() == 0
+                      and 'open' in pg.locator('.loc-pin').get_attribute('class'))
+                pg.screenshot(path=os.path.join(OUT, 'orte_karte_offen_handy.png'))
+                tap_el('.loc-dot')
+            check(f'Orte {tag}: Punkt öffnet den Ort (Name, Mitglieder)', pg.locator('.modal h2').inner_text() == 'Ort' and 'Hafen 港' in pg.inner_text('.modal')
+                  and pg.locator('.modal .link-list li').count() == 3 and pg.locator('.modal .loc-edit').count() == 1 and fits())
+            pg.keyboard.press('Escape'); pg.locator('.toolbar button:text-is("−")').click(); pg.wait_for_timeout(200)
+            k0 = pg.locator('.map-inner').get_attribute('style')
+            pg.locator('.toolbar .loc-list-btn').click(); pg.wait_for_timeout(300); pg.locator('.modal .loc-list button').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-show').click(); pg.wait_for_timeout(500)
+            check(f'Orte {tag}: „Auf Weltkarte zeigen“ im Ort zentriert und fächert auf', pg.locator('.modal').count() == 0 and k0 != pg.locator('.map-inner').get_attribute('style')
+                  and vis() == 'visible' and abs(pg.evaluate("(() => { const d = document.querySelector('.loc-dot').getBoundingClientRect(), c = document.querySelector('.canvas').getBoundingClientRect(); return (d.x + d.width / 2) - (c.x + c.width / 2); })()")) < 4)
+            tap_el('.loc-dot')
+            check(f'Orte {tag}: Ort wieder geöffnet (aufgefächert: ein Antippen genügt)', pg.locator('.modal h2').inner_text() == 'Ort')
+            pg.locator('.modal .loc-focus').click(); pg.wait_for_timeout(600)
+            dim = pg.evaluate("Object.fromEntries([...document.querySelectorAll('.node')].map(n => [n.dataset.char, n.classList.contains('dim')]))")
+            check(f'Orte {tag}: „Im Netz zeigen“ zeigt nur die Charaktere des Ortes', 'netz' in pg.evaluate('location.hash') and not dim['c1'] and not dim['c2'] and not dim['c4'] and dim['c3'] and dim['c0']
+                  and '3/31' in pg.inner_text('.focus-btn'))
+            check(f'Orte {tag}: Ort in der Legende (getrennt von Fraktionen, gedrückt)', pg.locator('.legend .legend-loc').count() == 1 and pg.locator('.legend .legend-loc').get_attribute('aria-pressed') == 'true'
+                  and pg.locator('.legend .legend-head').inner_text() == 'Orte')
+            check(f'Orte {tag}: Aussehen der Charaktere im Netz unverändert', pg.locator('.node[data-char="c1"]').get_attribute('class').replace(' picked', '') == cls_before.replace(' picked', '')
+                  and pg.locator('.node.loc-pick').count() == 0)
+            pg.locator('.legend .legend-loc').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: erneuter Klick in der Legende hebt auf', pg.locator('.node.dim').count() == 0 and pg.locator('.legend .legend-loc').get_attribute('aria-pressed') == 'false')
+            pg.locator('.legend .legend-loc').click(); pg.wait_for_timeout(200)
+            pg.locator('.legend button[data-faction="f1"]').click(); pg.wait_for_timeout(200)
+            check(f'Orte {tag}: Fraktion in der Legende ersetzt die Ortsauswahl', pg.locator('.legend .legend-loc').get_attribute('aria-pressed') == 'false')
+            pg.locator('.focus-clear').click(); pg.wait_for_timeout(200)
+            pg.locator('.focus-btn').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Auswahl-Fenster hat Abschnitt „Orte“', pg.locator('.focus-panel .lchip').count() == 1 and 'Orte' in pg.inner_text('.focus-panel'))
+            pg.locator('.focus-panel .lchip').click(); pg.wait_for_timeout(200)
+            check(f'Orte {tag}: Ort im Auswahl-Fenster wählen', pg.locator('.node:not(.dim)').count() == 3)
+            pg.locator('.focus-panel input[data-opt="lNb"]').check(); pg.wait_for_timeout(200)
+            check(f'Orte {tag}: „Mit ihren Verbindungen“ zeigt auch Verbundene', pg.locator('.node:not(.dim)').count() > 3)
+            pg.locator('.focus-panel button:has-text("Alles zurücksetzen")').click(); pg.locator('.focus-panel .icon-btn').click(); pg.wait_for_timeout(200)
+            # Neuer/anderer Charakter über das Formular zuordnen
+            pg.evaluate("document.querySelector('.node[data-char=\"c5\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))"); pg.wait_for_timeout(300)
+            pg.locator('.modal button:has-text("Bearbeiten")').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Formular hat Auswahl „Ort“', pg.locator('.modal select.loc-select option').count() == 2 and fits())
+            pg.locator('.modal select.loc-select').select_option(L); pg.wait_for_timeout(100)
+            check(f'Orte {tag}: Formular zeigt, dass die Position vom Ort kommt', 'Hafen 港' in pg.inner_text('.modal fieldset'))
+            pg.locator('.modal button:has-text("Speichern")').click(); pg.wait_for_timeout(500)
+            check(f'Orte {tag}: Zuordnung über das Formular gespeichert', loc_ids()['c5'] == L)
+            pg.locator('.toolbar button:has-text("＋ Charakter")').click()
+            cv = pg.locator('.canvas').bounding_box()
+            (pg.touchscreen.tap if mobile else pg.mouse.click)(cv['x'] + 30, cv['y'] + cv['height'] - 30); pg.wait_for_timeout(300)
+            pg.fill('.modal input[placeholder="Name des Charakters"]', 'Neuling'); pg.locator('.modal select.loc-select').select_option(L)
+            pg.locator('.modal button:has-text("Erstellen")').click(); pg.wait_for_timeout(500)
+            nid = pg.evaluate("(window.__db.characters.find(c => c.name === 'Neuling') || {}).id")
+            check(f'Orte {tag}: neuer Charakter direkt einem Ort zugeordnet', nid and loc_ids()[nid] == L)
+            pg.locator('.toolbar button:has-text("✋ Bewegen")').click()
+            # Infokarte -> „Auf Weltkarte zeigen“ zeigt den Ort aufgefächert
+            pg.evaluate("document.querySelector('.node[data-char=\"c1\"]').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))"); pg.wait_for_timeout(300)
+            pg.locator('.modal button:has-text("Auf Weltkarte zeigen")').click(); pg.wait_for_timeout(700)
+            check(f'Orte {tag}: „Auf Weltkarte zeigen“ öffnet den Ort mit hervorgehobenem Charakter', pg.inner_text('.loc-pin .loc-num') == '5' and vis() == 'visible'
+                  and 'focus' in pg.locator('.loc-member[data-char="c1"]').get_attribute('class'))
+            check(f'Orte {tag}: „Noch nicht auf der Karte“ ohne Ortsmitglieder', (pg.locator('.unplaced').count() == 0 and mobile) or 'Neuling' not in pg.inner_text('.unplaced'))
+            # Bearbeiten: Mitglieder im Netz ändern (c2 heraus)
+            pg.locator('.toolbar .loc-list-btn').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: „📍 Orte“ listet den Ort', pg.locator('.modal .loc-list li').count() == 1 and '5 Ch.' in pg.inner_text('.modal .loc-list'))
+            pg.locator('.modal .loc-list button').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-edit').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-pick-btn').click(); pg.wait_for_timeout(700)
+            check(f'Orte {tag}: Bearbeiten -> Netz mit den 5 vorgewählten Mitgliedern', pg.locator('.node.loc-pick').count() == 5 and 'Hafen 港' in pg.inner_text('.loc-bar'))
+            pg.locator('button:has-text("Alles zeigen")').click(); pg.wait_for_timeout(200)
+            tap_node('c2')
+            pg.locator('.loc-bar .loc-next').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Dialog „Ort bearbeiten“ mit 4 Charakteren, Speichern direkt', pg.locator('.modal h2').inner_text() == '📍 Ort bearbeiten'
+                  and pg.locator('.modal .loc-members-list .tag').count() == 4 and pg.inner_text('.modal .loc-save') == 'Speichern')
+            pg.locator('.modal input.loc-name').fill('Hafen Velmar'); pg.locator('.modal .loc-save').click(); pg.wait_for_timeout(600)
+            ids = loc_ids(); lr = pg.evaluate('window.__db.locations[0]')
+            check(f'Orte {tag}: Mitglied entfernt, Name geändert, Position behalten', ids['c2'] is None and ids['c1'] == L and lr['name'] == 'Hafen Velmar' and lr['map_x'] == locs[0]['map_x'])
+            # Ein zweiter Ort übernimmt einen Charakter (höchstens ein Ort je Charakter)
+            pg.locator('.toolbar .loc-btn').click(); pg.wait_for_timeout(300)
+            tap_node('c1'); pg.locator('.loc-bar .loc-next').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Hinweis „wechselt den Ort“', 'bisher Hafen Velmar' in pg.inner_text('.modal .loc-moved'))
+            pg.locator('.modal input.loc-name').fill('Burg'); pg.locator('.modal .loc-save').click(); pg.wait_for_timeout(600)
+            pg.locator('.banner.loc-place button:has-text("Abbrechen")').click(); pg.wait_for_timeout(400)
+            check(f'Orte {tag}: Abbrechen beim Platzieren führt zurück zum Dialog (nichts gespeichert)', pg.locator('.modal h2').inner_text() == '📍 Neuer Ort'
+                  and pg.locator('.modal input.loc-name').input_value() == 'Burg' and pg.evaluate('window.__db.locations.length') == 1)
+            pg.locator('.modal .loc-save').click(); pg.wait_for_timeout(500)
+            cv = pg.locator('.canvas').bounding_box()
+            (pg.touchscreen.tap if mobile else pg.mouse.click)(cv['x'] + cv['width'] * 0.3, cv['y'] + cv['height'] * 0.4); pg.wait_for_timeout(700)
+            l2 = [l['id'] for l in pg.evaluate('window.__db.locations') if l['name'] == 'Burg']
+            check(f'Orte {tag}: zweiter Ort übernimmt den Charakter', len(l2) == 1 and loc_ids()['c1'] == l2[0] and pg.locator('.loc-pin').count() == 2)
+            if not mobile:
+                pg.goto(U + f'#/b/{BID}/tabelle'); pg.wait_for_timeout(400)
+                pg.fill('input[type=search]', 'Hafen Velmar'); pg.wait_for_timeout(150)
+                check('Orte Desktop: Tabelle sucht nach Ort und zeigt ihn als Standort', pg.locator('tbody tr').count() == 3 and '📍 Hafen Velmar' in pg.inner_text('tbody'))
+                pg.fill('input[type=search]', '')
+                # Export / Import
+                pg.goto(U + '#/'); pg.wait_for_timeout(600)
+                with pg.expect_download() as dl:
+                    pg.locator('.board-card:has(h3:text-is("Testprojekt")) button:has-text("Exportieren")').click()
+                data = json.loads(open(dl.value.path(), encoding='utf-8').read())
+                ex = {l['name']: l for l in data.get('locations', [])}
+                c4 = next(c for c in data['characters'] if c['id'] == 'c4')
+                check('Orte: Export enthält Orte (Name, Position) und Zuordnung', set(ex) == {'Hafen Velmar', 'Burg'} and ex['Hafen Velmar']['mapPos']['x'] == locs[0]['map_x']
+                      and c4['location'] == ex['Hafen Velmar']['id'])
+                doc = {'format': 'charakter-netz', 'version': 2, 'name': 'Import mit Orten', 'factions': [], 'links': [],
+                       'locations': [{'id': 'L1', 'name': '  Markt  ', 'mapPos': {'x': 0.2, 'y': 0.3}}, {'id': 'L2', 'name': 'z' * 90, 'mapPos': {'x': 5, 'y': -1}},
+                                     {'id': 'L3', 'name': '   '}, {'id': 'L4', 'name': 'Ohne Position'}],
+                       'characters': [{'id': 'a', 'name': 'A', 'x': 0, 'y': 0, 'location': 'L1'}, {'id': 'b', 'name': 'B', 'x': 90, 'y': 0, 'location': 'L1'},
+                                      {'id': 'c', 'name': 'C', 'x': 180, 'y': 0, 'location': 'L3'}, {'id': 'd', 'name': 'D', 'x': 270, 'y': 0, 'location': 'gibtsnicht'}]}
+                pg.set_input_files('input[type=file][accept*="json"]', {'name': 'o.json', 'mimeType': 'application/json', 'buffer': json.dumps(doc).encode()}); pg.wait_for_timeout(1500)
+                r = pg.evaluate("""(() => { const d = window.__db; const b = d.boards.find(b => b.name === 'Import mit Orten'); if (!b) return null;
+                    const ls = d.locations.filter(l => l.board_id === b.id); const name = (id) => (ls.find(l => l.id === id) || {}).name || null;
+                    return { ls: ls.map(l => [l.name.length, l.map_x, l.map_y]), names: ls.map(l => l.name), ch: Object.fromEntries(d.characters.filter(c => c.board_id === b.id).map(c => [c.name, name(c.location_id)])) }; })()""")
+                check('Orte: Import übernimmt Orte und Zuordnung, prüft Name/Position, ungültige Bezüge -> ohne Ort',
+                      r and r['names'][0] == 'Markt' and [x[0] for x in r['ls']] == [5, 60, 13] and r['ls'][1][1:] == [1, 0] and r['ls'][2][1:] == [None, None]
+                      and r['ch'] == {'A': 'Markt', 'B': 'Markt', 'C': None, 'D': None}, r)
+                pg.goto(U + f'#/b/{BID}/karte'); pg.wait_for_timeout(600)
+            # Löschen: Charaktere bleiben und erscheinen wieder einzeln
+            pg.locator('.toolbar .loc-list-btn').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-list button:has-text("Hafen Velmar")').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-del').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal button:has-text("Löschen")').last.click(); pg.wait_for_timeout(600)
+            ids = loc_ids()
+            check(f'Orte {tag}: Ort gelöscht, Charaktere bleiben (ohne Ort) und erscheinen wieder einzeln', len(pg.evaluate("window.__db.locations.filter(l => l.board_id === '%s')" % BID)) == 1
+                  and ids['c4'] is None and ids['c5'] is None and pg.locator('.pin[data-char="c4"]').count() == 1 and pg.locator('.loc-pin').count() == 1)
+            # Besucher (nur ansehen): sieht Orte, kann sie nicht bearbeiten
+            pg.evaluate(f"""(() => {{ const d = window.__db; d.board_visits.push({{ user_id: 'u-owner', board_id: '{BID2}', visited_at: '2026-11-22T10:00:00Z', can_edit: false }});
+                const b = d.boards.find(b => b.id === '{BID2}'); b.map_path = '{BID2}/map-1.jpg'; b.map_w = 600; b.map_h = 400;
+                d.locations.push({{ id: 'lv', board_id: '{BID2}', name: '京都', map_x: 0.5, map_y: 0.5 }});
+                for (const [i, n] of ['太郎', '花子'].entries()) d.characters.push({{ id: 'v' + i, board_id: '{BID2}', name: n, short: '', info: '', place: '', image_path: null, x: i * 200, y: 0, map_x: 0.1, map_y: 0.1, dead: false, location_id: 'lv' }}); }})()""")
+            pg.goto(U + '#/'); pg.wait_for_timeout(500); pg.goto(U + f'#/b/{BID2}/netz'); pg.wait_for_timeout(800)
+            check(f'Orte {tag}: Besucher ohne „📍 Neuer Ort“, aber Ort in der Legende', pg.locator('.loc-btn').count() == 0 and pg.locator('.legend .legend-loc').count() == 1)
+            pg.goto(U + f'#/b/{BID2}/karte'); pg.wait_for_timeout(700)
+            check(f'Orte {tag}: Besucher sieht den Ort als einen Punkt (2)', pg.locator('.loc-pin').count() == 1 and pg.inner_text('.loc-pin .loc-num') == '2' and pg.locator('.pin:not(.loc-pin)').count() == 0)
+            pg.locator('.toolbar .loc-list-btn').click(); pg.wait_for_timeout(300)
+            pg.locator('.modal .loc-list button').click(); pg.wait_for_timeout(300)
+            check(f'Orte {tag}: Besucher: Ort ohne Bearbeiten/Löschen', pg.locator('.modal h2').inner_text() == 'Ort' and pg.locator('.modal .loc-edit').count() == 0
+                  and pg.locator('.modal .loc-del').count() == 0 and pg.locator('.modal .loc-focus').count() == 1)
+            ctx.close()
+
         section('Grundfunktionen', basics)
         section('Japanisch', japanese)
         section('Einladung', invite)
@@ -881,6 +1111,8 @@ def main():
         section('Bearbeitungsrechte Handy', rights, True)
         section('Notizzettel Desktop', notes, False)
         section('Notizzettel Handy', notes, True)
+        section('Orte Desktop', places, False)
+        section('Orte Handy', places, True)
         section('Updates', updates)
         b.close()
     srv.shutdown()

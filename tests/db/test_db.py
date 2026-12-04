@@ -19,7 +19,7 @@ SCHEMA = os.path.join(ROOT, 'supabase', 'schema.sql')
 MOCK = os.path.join(os.path.dirname(__file__), 'mock_supabase.sql')
 # Frühere veröffentlichte Stände (Commits), von denen ein Upgrade funktionieren muss.
 # Bei jeder Änderung an schema.sql den dann veröffentlichten Commit hier ergänzen.
-UPGRADE_FROM = ['42f3612', 'b4d7683', '624212f', '6773063', 'e695fe0']
+UPGRADE_FROM = ['42f3612', 'b4d7683', '624212f', '6773063', 'e695fe0', '6c10dac']
 
 OWNER, VISITOR, STRANGER = ('11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222',
                             '33333333-3333-3333-3333-333333333333')
@@ -166,6 +166,7 @@ def suite(db, label):
        where n.nspname = 'public' and p.prosecdef and has_function_privilege('authenticated', p.oid, 'execute');""")
     check(T('Nur die 5 gewollten API-Funktionen (Advisor-Warnung)'), ok and out == 'delete_my_account,get_share_token,open_shared_board,reset_share_link,transfer_board_owner', out)
     edit_rights_and_notes(db, T, cnt, bid, tok, C1, C2, F1)
+    locations(db, T, cnt, bid, C1, C2)
     # Ersteller übertragen (seit 2.8)
     owner_of = lambda: psql(db, f"select owner_id from boards where id='{bid}';")[1]
     tr = lambda user, new: psql(db, f"select transfer_board_owner('{bid}', '{new}');", user, 'authenticated')
@@ -262,6 +263,57 @@ def suite(db, label):
     check(T('Name mit 1 Zeichen abgelehnt'), not ok, err)
     # Konto löschen
     check(T('Konto löschen'), cnt(STRANGER, 'select delete_my_account();') != 'ERR' and cnt(None, f"select count(*) from auth.users where id='{STRANGER}';", None) == '0')
+
+
+def locations(db, T, cnt, bid, C1, C2):
+    """Orte (seit 2.12): örtliche Zusammenfassung von Charaktern. Stellt am Ende den Ausgangszustand wieder her."""
+    n = lambda user, sql: cnt(user, f'with u as ({sql} returning 1) select count(*) from u;')
+    L1, L2 = 'aaaaaaaa-0000-0000-0000-000000000001', 'aaaaaaaa-0000-0000-0000-000000000002'
+    loc_of = lambda c: psql(db, f"select coalesce(location_id::text, 'null') from characters where id='{c}';")[1]
+    check(T('Ort: Ersteller legt Ort mit Kartenposition an'), cnt(OWNER, f"insert into locations (id, board_id, name, map_x, map_y) values ('{L1}', '{bid}', 'Hafen', 0.25, 0.75);") != 'ERR')
+    check(T('Ort: Ersteller ordnet Charaktere zu'), n(OWNER, f"update characters set location_id='{L1}' where id in ('{C1}', '{C2}')") == '2')
+    check(T('Ort: Ersteller ändert Name und Position'), n(OWNER, f"update locations set name='Hafen 港', map_x=0.3, map_y=0.7 where id='{L1}'") == '1')
+    check(T('Ort: Besucher sieht Ort und Zuordnung'), cnt(VISITOR, 'select count(*) from locations;') == '1'
+          and cnt(VISITOR, f"select location_id from characters where id='{C1}';") == L1)
+    check(T('Ort: Fremder sieht keine Orte'), cnt(STRANGER, 'select count(*) from locations;') == '0')
+    check(T('Ort: ohne Anmeldung gesperrt'), cnt(None, 'select count(*) from locations;', 'anon') == 'ERR')
+    check(T('Ort: Besucher kann keinen Ort anlegen'), cnt(VISITOR, f"insert into locations (board_id, name) values ('{bid}', 'hack');") == 'ERR')
+    for name, sql in [('Ort umbenennen', f"update locations set name='hack' where id='{L1}'"),
+                      ('Ort löschen', f"delete from locations where id='{L1}'"),
+                      ('Zuordnung ändern', f"update characters set location_id=null where id='{C1}'")]:
+        r = n(VISITOR, sql)
+        check(T(f'Ort: Besucher darf nicht {name}'), r in ('0', 'ERR'), r)
+    check(T('Ort: Fremder darf keinen Ort anlegen'), cnt(STRANGER, f"insert into locations (board_id, name) values ('{bid}', 'hack');") == 'ERR')
+    check(T('Ort: Zuordnung nach Besucher-Versuchen unverändert'), loc_of(C1) == L1 and psql(db, f"select name from locations where id='{L1}';")[1] == 'Hafen 港')
+    # Prüfregeln
+    for name, vals in [('leerer Name', "'   ', null, null"), ('Name über 60 Zeichen', "repeat('a', 61), null, null"),
+                       ('Position außerhalb der Karte', "'X', 1.5, 0.5"), ('nur eine Koordinate', "'X', 0.5, null")]:
+        check(T(f'Ort: abgelehnt ({name})'), cnt(OWNER, f"insert into locations (board_id, name, map_x, map_y) values ('{bid}', {vals});") == 'ERR')
+    check(T('Ort: 60 Zeichen Japanisch ohne Position erlaubt'), n(OWNER, f"insert into locations (board_id, name) values ('{bid}', repeat('港', 60))") == '1')
+    check(T('Ort: Board nicht änderbar'), cnt(OWNER, f"update locations set board_id=gen_random_uuid() where id='{L1}';") == 'ERR')
+    check(T('Ort: created_at nicht änderbar'), cnt(OWNER, f"update locations set created_at='2000-01-01' where id='{L1}';") == 'ERR')
+    # Ort eines anderen Boards
+    ok, b2, err = psql(db, "insert into boards (name) values ('B2') returning id;", OWNER, 'authenticated')
+    check(T('Ort: Ort im zweiten Board'), ok and cnt(OWNER, f"insert into locations (id, board_id, name) values ('{L2}', '{b2}', 'Fremdort');") != 'ERR', err)
+    check(T('Ort: Charakter nicht an Ort eines anderen Boards'), cnt(OWNER, f"update characters set location_id='{L2}' where id='{C1}';") == 'ERR' and loc_of(C1) == L1)
+    check(T('Ort: neuer Charakter nicht an Ort eines anderen Boards'), cnt(OWNER, f"insert into characters (board_id, name, location_id) values ('{bid}', 'X', '{L2}');") == 'ERR')
+    check(T('Ort: wird mit dem Board gelöscht'), n(OWNER, f"delete from boards where id='{b2}'") == '1'
+          and psql(db, f"select count(*) from locations where id='{L2}';")[1] == '0')
+    # Bearbeiter
+    psql(db, f"update board_visits set can_edit=true where board_id='{bid}' and user_id='{VISITOR}';")
+    check(T('Ort: Bearbeiter legt Ort an und ordnet zu'), cnt(VISITOR, f"insert into locations (id, board_id, name, map_x, map_y) values ('{L2}', '{bid}', 'Turm', 0.5, 0.5);") != 'ERR'
+          and n(VISITOR, f"update characters set location_id='{L2}' where id='{C2}'") == '1')
+    check(T('Ort: Bearbeiter löscht Ort'), n(VISITOR, f"delete from locations where id='{L2}'") == '1')
+    psql(db, f"update board_visits set can_edit=false where board_id='{bid}' and user_id='{VISITOR}';")
+    check(T('Ort: gelöscht -> Charakter bleibt, nur ohne Ort'), loc_of(C2) == 'null' and psql(db, f"select count(*) from characters where id='{C2}';")[1] == '1')
+    check(T('Ort: Besucher nach Entzug wieder ohne Recht'), cnt(VISITOR, f"insert into locations (board_id, name) values ('{bid}', 'x');") == 'ERR')
+    # Grenze 500 je Board
+    psql(db, f"insert into locations (board_id, name) select '{bid}', 'g' || g from generate_series(1, 497) g;")
+    check(T('Ort: 500. Ort erlaubt'), cnt(OWNER, f"insert into locations (board_id, name) values ('{bid}', 'fünfhundert');") != 'ERR')
+    ok, _, err = psql(db, f"insert into locations (board_id, name) values ('{bid}', 'zuviel');", OWNER, 'authenticated')
+    check(T('Ort: 501. Ort abgelehnt'), not ok and 'limit_locations' in err, err)
+    # Aufräumen: Ort löschen, Zuordnung fällt weg
+    check(T('Ort: Ersteller löscht Orte'), n(OWNER, f"delete from locations where board_id='{bid}'") == '500' and loc_of(C1) == 'null')
 
 
 def edit_rights_and_notes(db, T, cnt, bid, tok, C1, C2, F1):

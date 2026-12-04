@@ -26,7 +26,7 @@
   const SB_KEY = String(CFG.SUPABASE_KEY || '');
   const EMAIL_DOMAIN = String(CFG.EMAIL_DOMAIN || 'users.charakter-netz.app');
   const BUCKET = 'board-images';
-  const APP_VERSION = '2.11'; // bei jeder Veröffentlichung zusammen mit dem Cache-Namen in sw.js erhöhen
+  const APP_VERSION = '2.12'; // bei jeder Veröffentlichung zusammen mit dem Cache-Namen in sw.js erhöhen
   const CONFIGURED = /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(SB_URL) && SB_KEY.length > 20 && !!window.supabase;
   // Benutzernamen: 2–24 Zeichen, Buchstaben/Ziffern . _ - sowie Japanisch (Hiragana, Katakana, Kanji).
   // Muss zu private.cn_username_ok() in supabase/schema.sql passen.
@@ -38,7 +38,9 @@
   // Notizzettel an Charakteren (seit 2.11): höchstens 4 je Charakter, je bis 280 Zeichen
   const NOTE_MAX = 4, NOTE_LEN = 280;
   const NOTE_KINDS = { note: { icon: '📝', label: 'Notiz' }, guess: { icon: '💭', label: 'Vermutung' }, decision: { icon: '✅', label: 'Entscheidung' } };
-  const CHAR_COLS = 'id,name,short,info,place,image_path,x,y,map_x,map_y,dead';
+  const CHAR_COLS = 'id,name,short,info,place,image_path,x,y,map_x,map_y,dead,location_id';
+  const LOC_COLS = 'id,name,map_x,map_y'; // Orte (seit 2.12)
+  const LOC_MAX = 500;
   const FACTION_COLS = 'id,name,color';
   const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
   const DEAD_COLOR = '#8b9099';
@@ -229,6 +231,7 @@
     if (/limit_boards/.test(m)) return 'Du hast die Höchstzahl von 200 Boards erreicht.';
     if (/limit_characters/.test(m)) return 'Dieses Board hat die Höchstzahl von 2000 Charakteren erreicht.';
     if (/limit_factions/.test(m)) return 'Ein Board kann höchstens 50 Fraktionen haben.';
+    if (/limit_locations/.test(m)) return `Ein Board kann höchstens ${LOC_MAX} Orte haben.`;
     if (/limit_notes/.test(m)) return `An einem Charakter können höchstens ${NOTE_MAX} Notizzettel hängen.`;
     if (/limit_links/.test(m)) return 'Dieses Board hat die Höchstzahl von 10 000 Verbindungen erreicht.';
     if (/Payload too large|exceeded the maximum|too large/i.test(m)) return 'Die Datei ist zu groß.';
@@ -316,18 +319,18 @@
     id: c.id, board_id: bid, name: c.name, short: c.short || '', info: c.info || '', place: c.place || '',
     image_path: c.imagePath || null, x: c.x, y: c.y,
     map_x: c.mapPos ? c.mapPos.x : null, map_y: c.mapPos ? c.mapPos.y : null,
-    dead: !!c.dead,
+    dead: !!c.dead, location_id: c.locationId || null,
   });
   const charFromRow = (r) => ({
     id: r.id, name: r.name, short: r.short, info: r.info, place: r.place, imagePath: r.image_path, image: null,
     x: r.x, y: r.y, mapPos: r.map_x != null && r.map_y != null ? { x: r.map_x, y: r.map_y } : null,
-    factionIds: [], dead: !!r.dead, notes: [],
+    factionIds: [], dead: !!r.dead, notes: [], locationId: r.location_id || null,
   });
   const noteFromRow = (r) => ({ id: r.id, kind: NOTE_KINDS[r.kind] ? r.kind : 'note', body: r.body, authorId: r.author_id, authorName: r.author_name || '', created: r.created_at });
 
   // Ein Board komplett vom Server laden (optional mit Bildadressen)
   async function loadBoard(bid, withUrls = true) {
-    const [b, chars, links, factions, cf, notes, visit] = await Promise.all([
+    const [b, chars, links, factions, cf, notes, visit, locs] = await Promise.all([
       q(sb.from('boards').select(BOARD_COLS).eq('id', bid).maybeSingle()),
       fetchAll('characters', CHAR_COLS, bid),
       fetchAll('links', LINK_COLS, bid),
@@ -335,6 +338,7 @@
       fetchAll('character_factions', 'character_id,faction_id,position', bid, ['character_id', 'faction_id']),
       fetchAll('character_notes', NOTE_COLS, bid, ['created_at', 'id']),
       me ? q(sb.from('board_visits').select('can_edit').eq('board_id', bid).eq('user_id', me.id).maybeSingle()).catch(() => null) : null,
+      fetchAll('locations', LOC_COLS, bid),
     ]);
     if (!b) return null;
     const out = {
@@ -345,7 +349,10 @@
       characters: chars.map(charFromRow),
       links: links.map((l) => ({ id: l.id, a: l.a, b: l.b, short: l.short, long: l.long })),
       factions: factions.filter((f) => COLOR_RE.test(f.color)).sort(byName),
+      locations: locs.map((l) => ({ id: l.id, name: l.name, mapPos: l.map_x != null && l.map_y != null ? { x: l.map_x, y: l.map_y } : null })).sort(byName),
     };
+    const lids = new Set(out.locations.map((l) => l.id));
+    for (const c of out.characters) if (c.locationId && !lids.has(c.locationId)) c.locationId = null;
     const cmap = new Map(out.characters.map((c) => [c.id, c]));
     cf.sort((x, y) => x.position - y.position);
     for (const r of cf) { const c = cmap.get(r.character_id); if (c && out.factions.some((f) => f.id === r.faction_id)) c.factionIds.push(r.faction_id); }
@@ -393,6 +400,9 @@
   let netMode = 'move';
   let placing = null; // {draft, isNew} oder {charId}
   let focusChar = null;
+  let locPick = null; // Orte (seit 2.12): { id, name, mapPos, isNew, sel: Set, boardId } während man im Netz Mitglieder wählt
+  let openLoc = null; // Ort, dessen Mitglieder auf der Karte aufgefächert gezeigt werden (nach dem Anlegen / „Auf Weltkarte zeigen“)
+  let openLocCenter = false; // … und die Karte auf ihn zentrieren („Auf Weltkarte zeigen“)
   let tableSort = { key: 'name', dir: 1 };
   let tableFilter = '';
   let routeSeq = 0;
@@ -528,7 +538,7 @@
   window.__cnLayout = autoLayout; // für die automatischen Tests (keine Daten, nur Rechnen)
   const focusStates = new Map();
   function focusOf(bid) {
-    if (!focusStates.has(bid)) focusStates.set(bid, { factions: new Set(), chars: new Set(), fNb: false, cNb: true, life: 'all', open: false });
+    if (!focusStates.has(bid)) focusStates.set(bid, { factions: new Set(), chars: new Set(), locs: new Set(), fNb: false, cNb: true, lNb: false, life: 'all', open: false });
     return focusStates.get(bid);
   }
 
@@ -541,7 +551,13 @@
   const byId = (id) => board.characters.find((c) => c.id === id);
   const byLink = (id) => board.links.find((l) => l.id === id);
   const byFaction = (id) => (id ? board.factions.find((f) => f.id === id) : null);
-  const newChar = (x, y) => ({ id: uid(), name: '', short: '', info: '', image: null, imagePath: null, place: '', x, y, mapPos: null, factionIds: [], dead: false, notes: [] });
+  const newChar = (x, y) => ({ id: uid(), name: '', short: '', info: '', image: null, imagePath: null, place: '', x, y, mapPos: null, factionIds: [], dead: false, notes: [], locationId: null });
+  // Orte (seit 2.12): Ein Charakter gehört zu höchstens einem Ort. Hat der Ort eine Kartenposition, erscheint er auf der
+  // Weltkarte nur als Teil der Ortsblase (seine eigene Position bleibt gespeichert, wird aber überdeckt).
+  const byLoc = (id) => (id ? (board.locations || []).find((l) => l.id === id) : null);
+  const locOf = (c) => byLoc(c.locationId);
+  const membersOf = (lid) => board.characters.filter((c) => c.locationId === lid);
+  const mapPosOf = (c) => { const l = locOf(c); return l && l.mapPos ? l.mapPos : c.mapPos; };
   const factionsOf = (c) => (c.factionIds || []).map(byFaction).filter(Boolean);
   // Farben eines Charakters: die Farben seiner Fraktionen (keine = neutral). Verstorbene behalten ihre Farben
   // und werden über die Klasse „dead“ verblasst/halbdurchsichtig dargestellt.
@@ -1131,9 +1147,9 @@
     const map = b.map ? { src: await dl(b.map.path), w: b.map.w, h: b.map.h } : null;
     const cover = b.coverPath ? await dl(b.coverPath) : null;
     const characters = [];
-    for (const c of b.characters) characters.push({ id: c.id, name: c.name, short: c.short, info: c.info, image: await dl(c.imagePath), place: c.place, x: c.x, y: c.y, mapPos: c.mapPos, factions: c.factionIds, dead: c.dead,
+    for (const c of b.characters) characters.push({ id: c.id, name: c.name, short: c.short, info: c.info, image: await dl(c.imagePath), place: c.place, x: c.x, y: c.y, mapPos: c.mapPos, factions: c.factionIds, dead: c.dead, location: c.locationId || null,
       notes: (c.notes || []).map((n) => ({ kind: n.kind, body: n.body, author: n.authorName, created: n.created })) });
-    const out = { format: 'charakter-netz', version: 2, id: b.id, name: b.name, created: Date.parse(b.created), updated: Date.parse(b.updated), map: map && map.src ? map : null, cover: cover ? { src: cover } : null, factions: b.factions, characters, links: b.links };
+    const out = { format: 'charakter-netz', version: 2, id: b.id, name: b.name, created: Date.parse(b.created), updated: Date.parse(b.updated), map: map && map.src ? map : null, cover: cover ? { src: cover } : null, factions: b.factions, locations: b.locations.map((l) => ({ id: l.id, name: l.name, mapPos: l.mapPos })), characters, links: b.links };
     const blob = new Blob([JSON.stringify(out)], { type: 'application/json' });
     const a = el('a', { href: URL.createObjectURL(blob), download: (b.name.replace(/[^\p{L}\p{N}\-_ ]+/gu, '').trim() || 'board') + '.json' });
     document.body.append(a); a.click(); a.remove();
@@ -1161,11 +1177,16 @@
     const factions = (Array.isArray(o.factions) ? o.factions : []).slice(0, 50)
       .filter((f) => f && typeof f.name === 'string' && f.name.trim() && COLOR_RE.test(f.color))
       .map((f) => { const id = uid(); fMap.set(f.id, id); return { id, name: str(f.name, 60).trim(), color: f.color.toLowerCase() }; });
+    const lMap = new Map();
+    const unit = (p) => (p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: clamp(p.x, 0, 1), y: clamp(p.y, 0, 1) } : null);
+    const locations = (Array.isArray(o.locations) ? o.locations : []).slice(0, LOC_MAX)
+      .filter((l) => l && typeof l.name === 'string' && l.name.trim())
+      .map((l) => { const id = uid(); lMap.set(l.id, id); return { id, name: [...l.name.trim()].slice(0, 60).join(''), mapPos: unit(l.mapPos) }; });
     const idMap = new Map();
     const characters = o.characters.slice(0, 2000).map((c) => {
       const id = uid(); idMap.set(c && c.id, id);
       const mp = c && c.mapPos && Number.isFinite(c.mapPos.x) && Number.isFinite(c.mapPos.y) ? { x: clamp(c.mapPos.x, 0, 1), y: clamp(c.mapPos.y, 0, 1) } : null;
-      return { id, name: str(c && c.name, 100).trim() || 'Unbenannt', short: str(c && c.short, 300), info: str(c && c.info, 20000), image: img(c && c.image), place: str(c && c.place, 2000), x: Math.round(num(c && c.x)), y: Math.round(num(c && c.y)), mapPos: mp, factionIds: [...new Set((c && Array.isArray(c.factions) ? c.factions : (c && c.faction ? [c.faction] : [])).map((x) => fMap.get(x)).filter(Boolean))].slice(0, 10), dead: !!(c && c.dead === true),
+      return { id, name: str(c && c.name, 100).trim() || 'Unbenannt', short: str(c && c.short, 300), info: str(c && c.info, 20000), image: img(c && c.image), place: str(c && c.place, 2000), x: Math.round(num(c && c.x)), y: Math.round(num(c && c.y)), mapPos: mp, factionIds: [...new Set((c && Array.isArray(c.factions) ? c.factions : (c && c.faction ? [c.faction] : [])).map((x) => fMap.get(x)).filter(Boolean))].slice(0, 10), dead: !!(c && c.dead === true), locationId: (c && lMap.get(c.location)) || null,
         notes: (c && Array.isArray(c.notes) ? c.notes : []).filter((n) => n && typeof n.body === 'string' && n.body.trim())
           .slice(0, NOTE_MAX).map((n) => ({ kind: NOTE_KINDS[n.kind] ? n.kind : 'note', body: [...n.body.trim()].slice(0, NOTE_LEN).join('') })) };
     });
@@ -1176,7 +1197,7 @@
       .filter((l) => { const k = [l.a, l.b].sort().join(); if (seen.has(k)) return false; seen.add(k); return true; });
     const map = o.map && img(o.map.src) ? { src: o.map.src } : null;
     const cover = o.cover && img(o.cover.src) ? { src: o.cover.src } : null;
-    return { name: str(o.name, 100).trim() || 'Importiertes Board', map, cover, factions, characters, links };
+    return { name: str(o.name, 100).trim() || 'Importiertes Board', map, cover, factions, locations, characters, links };
   }
   // Ein (geprüftes) Board im Format von Version 1 ins Konto hochladen
   async function uploadBoardObject(o, onProgress) {
@@ -1197,6 +1218,8 @@
         }
       }
       if (o.factions.length) await q(sb.from('factions').insert(o.factions.map((f) => ({ ...f, board_id: bid }))));
+      const locs = o.locations || [];
+      for (const part of chunks(locs, 500)) await q(sb.from('locations').insert(part.map((l) => ({ id: l.id, board_id: bid, name: l.name, map_x: l.mapPos ? l.mapPos.x : null, map_y: l.mapPos ? l.mapPos.y : null }))));
       const rows = new Array(o.characters.length);
       let done = 0, next = 0;
       const worker = async () => {
@@ -1451,6 +1474,12 @@
     name.addEventListener('input', () => { if (!d.image) setPrev(); });
     setPrev();
     const collect = () => { d.name = name.value.trim(); d.short = short.value.trim(); d.info = info.value; d.place = place.value; d.dead = dead.checked; };
+    // Ort (seit 2.12): Auswahl eines vorhandenen Ortes; hat der Ort eine Kartenposition, gilt diese auf der Weltkarte
+    const locSel = el('select', { class: 'loc-select', 'aria-label': 'Ort' },
+      el('option', { value: '', text: '– kein Ort –' }),
+      ...(board.locations || []).map((l) => el('option', { value: l.id, text: '📍 ' + l.name })));
+    locSel.value = byLoc(d.locationId) ? d.locationId : '';
+    locSel.addEventListener('change', () => { d.locationId = locSel.value || null; updMap(); });
     const mapState = el('span', { class: 'muted' });
     const rmPos = btn('Entfernen', () => { d.mapPos = null; updMap(); }, 'ghost small danger');
     const setPos = btn('Auf Weltkarte setzen', () => {
@@ -1459,7 +1488,12 @@
       placing = { draft: d, isNew };
       go(board.id, 'karte');
     }, 'small');
-    const updMap = () => { mapState.textContent = d.mapPos ? '✓ Auf der Weltkarte platziert' : 'Noch nicht auf der Weltkarte'; rmPos.hidden = !d.mapPos; };
+    const updMap = () => {
+      const l = byLoc(d.locationId);
+      mapState.textContent = l && l.mapPos ? `📍 Auf der Weltkarte beim Ort „${l.name}“` + (d.mapPos ? ' (eigene Position wird überdeckt)' : '')
+        : d.mapPos ? '✓ Auf der Weltkarte platziert' : 'Noch nicht auf der Weltkarte';
+      rmPos.hidden = !d.mapPos;
+    };
     updMap();
     const body = el('div', { class: 'form' },
       el('div', { class: 'form-img' }, preview, el('div', { class: 'col' }, el('label', { class: 'btn small' }, 'Bild wählen', file), rmImg)),
@@ -1471,6 +1505,10 @@
       field('Infos', info),
       el('fieldset', {}, el('legend', { text: 'Standort' }),
         field('Standort-Beschreibung', place),
+        board.locations && board.locations.length
+          ? el('div', { class: 'field' }, el('span', { text: 'Ort (optional)' }), locSel,
+            el('small', { class: 'muted', text: 'Auf der Weltkarte erscheinen alle Charaktere eines Ortes als ein Punkt an der Position des Ortes. Neue Orte legst du im Charakternetz über „📍 Neuer Ort“ an.' }))
+          : el('small', { class: 'muted loc-none', text: 'Orte (mehrere Charaktere als ein Punkt auf der Weltkarte) legst du im Charakternetz über „📍 Neuer Ort“ an.' }),
         el('div', { class: 'row' }, mapState, setPos, rmPos)));
     const saveBtn = btn(isNew ? 'Erstellen' : 'Speichern', () => {
       collect();
@@ -1489,7 +1527,7 @@
             board.factions.sort(byName);
           }
           if (d._blob) { uploaded = await uploadImage(board.id, d._blob, 'p-'); path = uploaded; } else if (d._rm) path = null;
-          const rec = { id: d.id, name: d.name, short: d.short, info: d.info, place: d.place, imagePath: path, image: path ? d.image : null, x: d.x, y: d.y, mapPos: d.mapPos, factionIds: chosen.map((f) => f.id), dead: !!d.dead, notes: old ? (old.notes || []) : [] };
+          const rec = { id: d.id, name: d.name, short: d.short, info: d.info, place: d.place, imagePath: path, image: path ? d.image : null, x: d.x, y: d.y, mapPos: d.mapPos, factionIds: chosen.map((f) => f.id), dead: !!d.dead, notes: old ? (old.notes || []) : [], locationId: byLoc(d.locationId) ? d.locationId : null };
           const row = charRow(rec, board.id);
           if (isNew) await q(sb.from('characters').insert(row));
           else { const { id, board_id: _b, ...rest } = row; mustAffect(await q(sb.from('characters').update(rest).eq('id', id).select('id'))); }
@@ -1523,12 +1561,14 @@
         el('div', {}, el('h3', {}, colorName(c)), c.short ? el('p', { class: 'lead', text: c.short }) : null,
           el('div', { class: 'row tags' },
             factionsOf(c).map(factionTag),
-            c.dead ? paint(el('span', { class: 'tag' }, el('span', { class: 'dot' }), el('span', { text: 'Verstorben' })), DEAD_COLOR) : null))),
+            c.dead ? paint(el('span', { class: 'tag' }, el('span', { class: 'dot' }), el('span', { text: 'Verstorben' })), DEAD_COLOR) : null,
+            locOf(c) ? el('button', { type: 'button', class: 'tag loc-tag', title: 'Ort anzeigen', onclick: () => locInfo(c.locationId) }, el('span', { text: '📍 ' + locOf(c).name })) : null))),
       notesSection(c),
       c.info ? section('Infos', el('p', { class: 'pre', text: c.info })) : null,
-      (c.place || c.mapPos) ? section('Standort',
+      (c.place || mapPosOf(c) || locOf(c)) ? section('Standort',
+        locOf(c) ? el('p', {}, el('span', { text: 'Ort: ' }), el('button', { class: 'linkbtn', type: 'button', onclick: () => locInfo(c.locationId) }, el('strong', { text: '📍 ' + locOf(c).name }))) : null,
         c.place ? el('p', { class: 'pre', text: c.place }) : null,
-        c.mapPos && board.map ? btn('Auf Weltkarte zeigen', () => { focusChar = id; go(board.id, 'karte'); }, 'small') : null) : null,
+        mapPosOf(c) && board.map ? btn('Auf Weltkarte zeigen', () => { focusChar = id; go(board.id, 'karte'); }, 'small') : null) : null,
       section(`Verbindungen (${links.length})`, links.length
         ? btn('🔍 Im Netz hervorheben', () => {
           const F = focusOf(board.id); F.chars = new Set([id]); F.factions = new Set(); F.cNb = true;
@@ -1634,6 +1674,115 @@
       el('p', {}, el('span', { text: 'Hängt an ' }), el('button', { class: 'linkbtn', type: 'button', onclick: () => charInfo(c.id) }, colorName(c))),
       stickyCard(c, n, () => { closeModal(); renderBoard(); })),
     [btn('Zum Charakter', () => charInfo(c.id), 'ghost'), btn('Schließen', closeModal, 'primary')]);
+  }
+
+  // ---------- Orte (seit 2.12) ----------
+  // Örtliche Zusammenfassung: Charaktere eines Ortes erscheinen auf der Weltkarte als ein Punkt an der Position des Ortes.
+  // Getrennt von Fraktionen; das Aussehen der Charaktere im Netz ändert sich nicht.
+  const locDraft = (l) => ({ id: l ? l.id : uid(), name: l ? l.name : '', mapPos: l && l.mapPos ? { ...l.mapPos } : null, isNew: !l,
+    sel: new Set(l ? membersOf(l.id).map((c) => c.id) : []), boardId: board.id });
+  // Im Netz Mitglieder wählen (Klick auf Kreise, erneuter Klick nimmt sie wieder heraus)
+  function startLocPick(dr) {
+    if (!canEdit()) return;
+    locPick = dr; closeModal();
+    if (view === 'netz') renderBoard(); else go(board.id, 'netz');
+  }
+  async function saveLoc(dr) {
+    const row = { name: dr.name, map_x: dr.mapPos ? dr.mapPos.x : null, map_y: dr.mapPos ? dr.mapPos.y : null };
+    if (dr.isNew) {
+      await q(sb.from('locations').insert({ id: dr.id, board_id: board.id, ...row }));
+      board.locations.push({ id: dr.id, name: dr.name, mapPos: dr.mapPos });
+      dr.isNew = false; // schlägt danach etwas fehl, wird beim nächsten Versuch nur noch geändert
+    } else {
+      mustAffect(await q(sb.from('locations').update(row).eq('id', dr.id).select('id')));
+      Object.assign(byLoc(dr.id), { name: dr.name, mapPos: dr.mapPos });
+    }
+    board.locations.sort(byName);
+    const cur = new Set(membersOf(dr.id).map((c) => c.id));
+    const add = [...dr.sel].filter((id) => !cur.has(id) && byId(id));
+    const rm = [...cur].filter((id) => !dr.sel.has(id));
+    for (const [ids, val] of [[add, dr.id], [rm, null]]) {
+      for (const part of chunks(ids, 100)) {
+        mustAffect(await q(sb.from('characters').update({ location_id: val }).in('id', part).select('id')));
+        for (const id of part) { const c = byId(id); if (c) c.locationId = val; }
+      }
+    }
+  }
+  // Name, Mitglieder und Position eines (neuen) Ortes
+  function locDialog(dr) {
+    if (!canEdit()) return;
+    const name = el('input', { type: 'text', value: dr.name, maxlength: 60, class: 'loc-name', placeholder: 'z. B. Hafenstadt Velmar, Burg Eisenfels, Lager' });
+    const members = [...dr.sel].map(byId).filter(Boolean).sort(byName);
+    const moved = members.filter((c) => c.locationId && c.locationId !== dr.id && byLoc(c.locationId));
+    const ok = () => {
+      dr.name = name.value.trim();
+      if (!dr.name) { toast('Bitte einen Namen für den Ort eingeben.'); name.focus(); return false; }
+      if (board.locations.some((l) => l.id !== dr.id && fold(l.name) === fold(dr.name))) { toast('Diesen Ort gibt es schon.'); name.focus(); return false; }
+      return true;
+    };
+    const toMap = () => { if (!ok()) return; placing = { loc: dr }; closeModal(); go(board.id, 'karte'); };
+    const posRow = el('div', { class: 'row' },
+      el('span', { class: 'muted loc-pos-state', text: dr.mapPos ? '✓ Position auf der Weltkarte festgelegt' : board.map ? 'Noch keine Position' : 'Noch keine Weltkarte – die Position legst du fest, sobald es eine gibt.' }),
+      board.map && dr.mapPos ? btn('Position ändern', toMap, 'small loc-move') : null);
+    const needPos = dr.isNew && board.map && !dr.mapPos;
+    const save = btn(needPos ? 'Weiter: Position auf der Karte →' : 'Speichern', () => {
+      if (!ok()) return;
+      if (needPos) { toMap(); return; }
+      busy(save, async () => {
+        try { await saveLoc(dr); } catch (e) { toast(errMsg(e)); return; }
+        toast(`Ort „${dr.name}“ gespeichert.`);
+        renderBoard(currentModal !== formBack);
+      });
+    }, 'primary loc-save');
+    name.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !imeEnter(e)) save.click(); });
+    const formBack = modal(dr.isNew ? '📍 Neuer Ort' : '📍 Ort bearbeiten', el('div', { class: 'form' },
+      field('Name des Ortes', name),
+      el('div', { class: 'field' }, el('span', { text: `Charaktere an diesem Ort (${members.length})` }),
+        members.length ? el('div', { class: 'row tags loc-members-list' }, members.map((c) => el('span', { class: 'tag' }, colorName(c))))
+          : el('p', { class: 'muted', text: 'Noch keine – wähle sie im Charakternetz durch Anklicken der Kreise.' }),
+        btn('← Charaktere im Netz wählen', () => { dr.name = name.value.trim(); startLocPick(dr); }, 'small ghost loc-pick-btn')),
+      moved.length ? el('p', { class: 'muted small loc-moved', text: `Wechseln den Ort: ${moved.map((c) => `${c.name} (bisher ${locOf(c).name})`).join(', ')}` }) : null,
+      el('fieldset', {}, el('legend', { text: 'Position auf der Weltkarte' }), posRow,
+        el('small', { class: 'muted', text: 'Die Position des Ortes gilt für alle seine Charaktere – ihre eigene Kartenposition wird überdeckt (und kommt zurück, wenn sie den Ort verlassen).' }))),
+    [btn('Abbrechen', () => { closeModal(); if (!dr.isNew && byLoc(dr.id)) locInfo(dr.id); }, 'ghost'), save]).parentElement;
+    if (!dr.name) setTimeout(() => name.focus(), 50);
+  }
+  function locInfo(id) {
+    const l = byLoc(id);
+    if (!l) return;
+    const members = membersOf(id).sort(byName);
+    const body = el('div', { class: 'info' },
+      el('h3', { class: 'loc-title', text: '📍 ' + l.name }),
+      el('p', { class: 'muted', text: l.mapPos ? 'Auf der Weltkarte erscheinen alle Charaktere dieses Ortes als ein Punkt.' : 'Dieser Ort hat noch keine Position auf der Weltkarte.' }),
+      section(`Charaktere (${members.length})`,
+        members.length ? el('ul', { class: 'link-list' }, members.map((c) => el('li', {}, el('button', { class: 'linkbtn', type: 'button', onclick: () => charInfo(c.id) }, colorName(c)))))
+          : el('p', { class: 'muted', text: 'Noch keine Charaktere an diesem Ort.' })),
+      el('div', { class: 'row' },
+        members.length ? btn('🔍 Im Netz zeigen', () => {
+          const F = focusOf(board.id); F.locs = new Set([id]); F.factions = new Set(); F.chars = new Set();
+          closeModal(); if (view === 'netz') renderBoard(); else go(board.id, 'netz');
+        }, 'small loc-focus') : null,
+        l.mapPos && board.map ? btn('Auf Weltkarte zeigen', () => { openLoc = id; openLocCenter = true; closeModal(); if (view === 'karte') renderBoard(); else go(board.id, 'karte'); }, 'small loc-show') : null));
+    const actions = canEdit()
+      ? [btn('Löschen', () => confirmBox('Ort löschen?', `Der Ort „${l.name}“ wird gelöscht. Die ${members.length} Charaktere bleiben erhalten und erscheinen wieder an ihrer eigenen Kartenposition.`, 'Löschen', async () => {
+        try { mustAffect(await q(sb.from('locations').delete().eq('id', id).select('id'))); } catch (e) { toast(errMsg(e)); return; }
+        board.locations = board.locations.filter((x) => x.id !== id);
+        for (const c of board.characters) if (c.locationId === id) c.locationId = null;
+        const F = focusOf(board.id); if (F.locs) F.locs.delete(id);
+        renderBoard();
+      }), 'ghost danger left loc-del'), btn('Bearbeiten', () => locDialog(locDraft(l)), 'primary loc-edit')]
+      : [btn('Schließen', closeModal)];
+    modal('Ort', body, actions);
+  }
+  // Übersicht aller Orte (Weltkarte, Knopf „📍 Orte“)
+  function locList() {
+    const ls = board.locations || [];
+    modal('📍 Orte', el('div', { class: 'form' },
+      ls.length ? el('ul', { class: 'link-list loc-list' }, ls.map((l) => el('li', {}, el('button', { class: 'linkbtn', type: 'button', onclick: () => locInfo(l.id) },
+        el('strong', { text: '📍 ' + l.name }), ` · ${membersOf(l.id).length} Ch.` + (l.mapPos ? '' : ' · ohne Position')))))
+        : el('p', { class: 'muted', text: 'Noch keine Orte.' }),
+      el('small', { class: 'muted', text: 'Ein Ort fasst mehrere Charaktere zusammen: Auf der Weltkarte erscheinen sie als ein Punkt; fährt man darüber, werden sie halbdurchsichtig aufgefächert.' })),
+    [canEdit() ? btn('+ Neuer Ort', () => startLocPick(locDraft(null)), 'ghost left loc-new') : null, btn('Schließen', closeModal, 'primary')].filter(Boolean));
   }
 
   // ---------- Verbindungen ----------
@@ -1758,19 +1907,24 @@
 
     // ---- Auswahl: Wer ist hervorgehoben, wer nur noch minimal sichtbar? ----
     const F = focusOf(board.id);
-    const focusOn = () => F.factions.size > 0 || F.chars.size > 0 || F.life !== 'all';
+    if (!F.locs) F.locs = new Set();
+    for (const id of [...F.locs]) if (!byLoc(id)) F.locs.delete(id);
+    if (locPick && (locPick.boardId !== board.id || !canEdit())) locPick = null;
+    if (locPick) { F.open = false; netMode = 'move'; } // beim Wählen der Mitglieder eines Ortes ist das Auswahl-Fenster zu
+    const focusOn = () => F.factions.size > 0 || F.chars.size > 0 || F.locs.size > 0 || F.life !== 'all';
     function computeFocus() {
-      const sel = F.factions.size > 0 || F.chars.size > 0;
+      const sel = F.factions.size > 0 || F.chars.size > 0 || F.locs.size > 0;
       const inFac = (c) => (c.factionIds || []).some((f) => F.factions.has(f));
-      const picked = new Set(); // ausdrücklich gewählt (Fraktionsmitglied oder einzeln)
-      if (sel) for (const c of board.characters) if (F.chars.has(c.id) || inFac(c)) picked.add(c.id);
+      const inLoc = (c) => !!c.locationId && F.locs.has(c.locationId);
+      const picked = new Set(); // ausdrücklich gewählt (Fraktions-/Ortsmitglied oder einzeln)
+      if (sel) for (const c of board.characters) if (F.chars.has(c.id) || inFac(c) || inLoc(c)) picked.add(c.id);
       const vis = new Set(sel ? picked : board.characters.map((c) => c.id));
-      if (sel && (F.fNb || F.cNb)) {
+      if (sel && (F.fNb || F.cNb || F.lNb)) {
         for (const l of board.links) {
           for (const [x, y] of [[l.a, l.b], [l.b, l.a]]) {
             if (!picked.has(x)) continue;
             const c = byId(x);
-            if (c && ((F.cNb && F.chars.has(x)) || (F.fNb && inFac(c)))) vis.add(y);
+            if (c && ((F.cNb && F.chars.has(x)) || (F.fNb && inFac(c)) || (F.lNb && inLoc(c)))) vis.add(y);
           }
         }
       }
@@ -1780,7 +1934,7 @@
     let countEl = null; let legendEl = null; let charQuery = '';
     const focusBtn = btn('🔍 Auswahl', () => { F.open = !F.open; renderPanel(); applyFocus(); updHint(); }, 'small focus-btn');
     const clearBtn = btn('✕ Auswahl aufheben', () => resetFocus(), 'small ghost focus-clear');
-    function resetFocus() { F.factions = new Set(); F.chars = new Set(); F.fNb = false; F.cNb = true; F.life = 'all'; renderPanel(); applyFocus(); }
+    function resetFocus() { F.factions = new Set(); F.chars = new Set(); F.locs = new Set(); F.fNb = false; F.cNb = true; F.lNb = false; F.life = 'all'; renderPanel(); applyFocus(); }
     function applyFocus() {
       const on = focusOn(); const r = computeFocus();
       wrap.classList.toggle('focusing', on);
@@ -1805,6 +1959,8 @@
       clearBtn.hidden = !on;
       if (countEl) countEl.textContent = `${shown} von ${board.characters.length} sichtbar`;
       if (legendEl) for (const it of legendEl.querySelectorAll('[data-faction]')) it.setAttribute('aria-pressed', String(F.factions.has(it.dataset.faction)));
+      if (legendEl) for (const it of legendEl.querySelectorAll('[data-loc]')) it.setAttribute('aria-pressed', String(F.locs.has(it.dataset.loc)));
+      for (const g of gn.children) g.classList.toggle('loc-pick', !!locPick && locPick.sel.has(g.dataset.char));
       if (linkEls.size) cullLabels();
       cullNames();
     }
@@ -1839,6 +1995,15 @@
         cb.addEventListener('change', () => { F[key] = cb.checked; applyFocus(); });
         return el('label', { class: 'check' }, cb, el('span', { text: label }));
       };
+      const locChip = (l) => {
+        const b = el('button', { type: 'button', class: 'fchip lchip', 'aria-pressed': String(F.locs.has(l.id)), onclick: () => {
+          if (F.locs.has(l.id)) F.locs.delete(l.id); else F.locs.add(l.id);
+          b.setAttribute('aria-pressed', String(F.locs.has(l.id))); applyFocus();
+        } }, el('span', { text: '📍' }), el('span', { text: l.name }));
+        b.dataset.loc = l.id;
+        return b;
+      };
+      const usedLocs = (board.locations || []).filter((l) => board.characters.some((c) => c.locationId === l.id));
       const lifeOpts = [['all', 'Beide'], ['alive', 'Lebende'], ['dead', 'Verstorbene']];
       const life = el('div', { class: 'seg', role: 'radiogroup', 'aria-label': 'Status' });
       for (const [v, label] of lifeOpts) {
@@ -1857,6 +2022,9 @@
         el('h4', { text: 'Fraktionen' }),
         board.factions.length ? el('div', { class: 'fchips' }, board.factions.map(chip)) : el('p', { class: 'muted', text: 'Noch keine Fraktionen.' }),
         nb('fNb', 'Mit ihren Verbindungen'),
+        usedLocs.length ? el('h4', { text: 'Orte' }) : null,
+        usedLocs.length ? el('div', { class: 'fchips' }, usedLocs.map(locChip)) : null,
+        usedLocs.length ? nb('lNb', 'Mit ihren Verbindungen') : null,
         el('h4', { text: 'Einzelne Charaktere' }),
         charSearch, charList,
         nb('cNb', 'Mit ihren Verbindungen'),
@@ -1867,6 +2035,10 @@
     }
     // Klick auf einen Kreis: bei offenem Auswahl-Fenster aus-/abwählen, sonst Infokarte
     function tapChar(c) {
+      if (locPick) { // Ort: Mitglied hinzufügen bzw. wieder herausnehmen
+        if (locPick.sel.has(c.id)) locPick.sel.delete(c.id); else locPick.sel.add(c.id);
+        applyFocus(); updLocBar(); return;
+      }
       if (F.open) { if (F.chars.has(c.id)) F.chars.delete(c.id); else F.chars.add(c.id); fillCharList(); applyFocus(); return; }
       charInfo(c.id);
     }
@@ -1881,6 +2053,7 @@
     }
     function updHint() {
       const touch = matchMedia('(pointer: coarse)').matches;
+      if (locPick) { hint.textContent = (touch ? 'Ort: Kreis antippen' : 'Ort: Kreis anklicken') + ' = hinzufügen, nochmal = wieder entfernen · Hintergrund ziehen: Ansicht bewegen'; return; }
       if (F.open && netMode !== 'link') { hint.textContent = (touch ? 'Auswahl: Kreis antippen' : 'Auswahl: Kreis anklicken') + ' = aus- oder abwählen · Hintergrund ziehen: Ansicht bewegen'; return; }
       const txt = canEdit() ? {
         move: board.characters.length ? (touch ? 'Kreise ziehen zum Verschieben · Tippen: Infos · Hintergrund ziehen: Ansicht bewegen · zwei Finger: Zoom' : 'Kreise ziehen zum Verschieben · Klick auf Kreis oder Linie: Infos · Hintergrund ziehen: Ansicht bewegen · Mausrad: Zoom') : 'Wähle „＋ Charakter“ und klicke auf eine freie Stelle, um deinen ersten Charakter zu erstellen.',
@@ -2175,21 +2348,32 @@
     function legend() {
       const used = board.factions.filter((f) => board.characters.some((c) => (c.factionIds || []).includes(f.id)));
       const anyDead = board.characters.some((c) => c.dead);
-      if (!used.length && !anyDead) return null;
+      const locs = (board.locations || []).filter((l) => board.characters.some((c) => c.locationId === l.id));
+      if (!used.length && !anyDead && !locs.length) return null;
+      // Klick auf einen Ort: nur seine Charaktere zeigen (wie bei Fraktionen, aber ohne Farbe)
+      const locItem = (l) => {
+        const b = el('button', { type: 'button', class: 'legend-item legend-loc', title: `Nur „${l.name}“ zeigen`, 'aria-pressed': 'false', onclick: () => {
+          const only = F.locs.size === 1 && F.locs.has(l.id) && !F.chars.size && !F.factions.size;
+          F.locs = only ? new Set() : new Set([l.id]); F.factions = new Set(); F.chars = new Set(); renderPanel(); applyFocus();
+        } }, el('span', { class: 'loc-ico', text: '📍' }), el('span', { text: l.name }));
+        b.dataset.loc = l.id;
+        return b;
+      };
       // Klick auf eine Fraktion: nur ihre Mitglieder zeigen (erneuter Klick hebt das wieder auf)
       const item = (f) => {
         const b = el('button', { type: 'button', class: 'legend-item', title: `Nur „${f.name}“ zeigen`, 'aria-pressed': 'false', onclick: () => {
-          const only = F.factions.size === 1 && F.factions.has(f.id) && !F.chars.size;
-          F.factions = only ? new Set() : new Set([f.id]); F.chars = new Set(); renderPanel(); applyFocus();
+          const only = F.factions.size === 1 && F.factions.has(f.id) && !F.chars.size && !F.locs.size;
+          F.factions = only ? new Set() : new Set([f.id]); F.chars = new Set(); F.locs = new Set(); renderPanel(); applyFocus();
         } }, el('span', { class: 'dot' }), el('span', { text: f.name }));
         b.dataset.faction = f.id;
         return paint(b, f.color);
       };
       return el('div', { class: 'legend', 'aria-label': 'Legende' }, used.map(item),
-        anyDead ? el('span', { class: 'legend-item legend-dead', title: 'Verstorbene behalten ihre Fraktionsfarben und werden verblasst dargestellt' }, el('span', { class: 'dot' }), el('span', { text: 'Verstorben † (verblasst)' })) : null);
+        anyDead ? el('span', { class: 'legend-item legend-dead', title: 'Verstorbene behalten ihre Fraktionsfarben und werden verblasst dargestellt' }, el('span', { class: 'dot' }), el('span', { text: 'Verstorben † (verblasst)' })) : null,
+        locs.length ? el('span', { class: 'legend-head', text: 'Orte' }) : null, locs.map(locItem));
     }
     function nodeTap(c) {
-      if (netMode !== 'link') { tapChar(c); return; }
+      if (netMode !== 'link' || locPick) { tapChar(c); return; }
       if (!first) { first = c.id; drawNodes(); updHint(); return; }
       if (first === c.id) { first = null; rubber.style.display = 'none'; drawNodes(); updHint(); return; }
       const a = first; first = null; rubber.style.display = 'none'; drawNodes(); updHint();
@@ -2294,8 +2478,21 @@
       const prev = layoutUndo.get(board.id);
       try { await savePositions(prev); layoutUndo.delete(board.id); } catch (e) { toast(errMsg(e)); } finally { netT.delete(board.id); renderBoard(); }
     }), 'small ghost undo-btn') : null;
-    main.append(el('div', { class: 'toolbar' }, canEdit() ? modeBtns : null, canEdit() ? btn('🎨 Fraktionen', factionDialog, 'small') : null,
-      focusBtn, clearBtn, islBtn, notesBtn, arrangeBtn, undoBtn, el('div', { class: 'spacer' }), zoomButtons(pz, fit)), wrap, hint);
+    // Orte (seit 2.12): „📍 Neuer Ort“ -> Kreise anklicken (nochmal = wieder heraus) -> „Weiter“ -> Name + Position
+    const locBtn = canEdit() ? btn([el('span', { text: '📍' }), el('span', { class: 'lbl', text: ' Neuer Ort' })], () => { locPick = locDraft(null); renderBoard(); }, 'small loc-btn') : null;
+    if (locBtn) locBtn.title = 'Neuen Ort anlegen: mehrere Charaktere werden auf der Weltkarte zu einem Punkt';
+    const locCount = el('strong', { class: 'loc-count' });
+    function updLocBar() { if (locPick) locCount.textContent = `${locPick.sel.size} gewählt`; }
+    const locBar = locPick ? el('div', { class: 'banner loc-bar' },
+      el('span', { class: 'loc-bar-text', text: locPick.isNew ? '📍 Neuer Ort: Kreise anklicken (nochmal = wieder entfernen)' : `📍 Ort „${locPick.name}“: Kreise anklicken (nochmal = wieder entfernen)` }),
+      locCount,
+      btn('Weiter →', () => { const dr = locPick; locPick = null; renderBoard(); locDialog(dr); }, 'small primary loc-next'),
+      btn('Abbrechen', () => { const dr = locPick; locPick = null; renderBoard(); if (!dr.isNew && byLoc(dr.id)) locInfo(dr.id); }, 'small ghost loc-cancel')) : null;
+    updLocBar();
+    main.append(locPick
+      ? el('div', { class: 'toolbar' }, locBar, el('div', { class: 'spacer' }), zoomButtons(pz, fit))
+      : el('div', { class: 'toolbar' }, canEdit() ? modeBtns : null, canEdit() ? btn('🎨 Fraktionen', factionDialog, 'small') : null, locBtn,
+        focusBtn, clearBtn, islBtn, notesBtn, arrangeBtn, undoBtn, el('div', { class: 'spacer' }), zoomButtons(pz, fit)), wrap, hint);
     svg.addEventListener('pointerover', (e) => {
       if (e.pointerType !== 'mouse' || pz.h) return;
       const n = e.target.closest && e.target.closest('.node, .note');
@@ -2353,8 +2550,42 @@
     const img = el('img', { src: safeSrc(M.src), alt: 'Weltkarte', draggable: 'false', width: M.w, height: M.h });
     inner.append(img);
     const pins = [];
+    // Orte (seit 2.12): Charaktere eines Ortes mit Position erscheinen nur als ein Punkt; beim Darüberfahren (Maus),
+    // Tastatur-Fokus oder erstem Antippen werden sie halbdurchsichtig um den Punkt aufgefächert.
+    const placedLocs = (board.locations || []).filter((l) => l.mapPos);
+    const hidden = new Set(board.characters.filter((c) => { const l = locOf(c); return l && l.mapPos; }).map((c) => c.id));
+    for (const l of placedLocs) {
+      const mem = membersOf(l.id).sort(byName);
+      // Ringe um den Punkt: innen 6 Plätze, jeder weitere Ring mehr. Die (unsichtbare) Fläche des Fächers hält den Hover,
+      // damit man mit der Maus vom Punkt zu einem Mitglied fahren kann.
+      const spots = []; let ring = 0, slot = 0, cap = 6;
+      mem.forEach((c, i) => {
+        const rad = 56 + ring * 46; const a = -Math.PI / 2 + (slot / Math.min(cap, mem.length - (i - slot))) * Math.PI * 2 + ring * 0.35;
+        spots.push({ c, x: Math.cos(a) * rad, y: Math.sin(a) * rad, rad });
+        if (++slot >= cap) { ring++; slot = 0; cap = Math.round(cap * 1.6); }
+      });
+      const R0 = (spots.length ? Math.max(...spots.map((x) => x.rad)) : 0) + 34;
+      const fan = el('div', { class: 'loc-fan', 'aria-hidden': 'true' });
+      fan.style.width = fan.style.height = 2 * R0 + 'px'; fan.style.left = fan.style.top = -R0 + 'px';
+      for (const { c, x, y } of spots) {
+        const m = el('div', { class: 'loc-member' + (c.dead ? ' dead' : ''), title: displayName(c) },
+          paintMany(el('span', { class: 'pin-dot' }, avatarContent(c)), colorsOf(c)), el('span', { class: 'pin-name' }, colorName(c)));
+        m.dataset.char = c.id;
+        m.style.left = (R0 + x).toFixed(1) + 'px'; m.style.top = (R0 + y).toFixed(1) + 'px';
+        fan.append(m);
+      }
+      const p = el('div', { class: 'pin loc-pin' + (openLoc === l.id ? ' open' : ''), role: 'button', tabindex: 0, title: `📍 ${l.name} (${mem.length})`, 'aria-label': `Ort ${l.name}, ${mem.length} Charaktere` },
+        fan,
+        el('span', { class: 'loc-dot' }, el('span', { class: 'loc-num', text: String(mem.length) })),
+        el('span', { class: 'pin-name loc-name' }, el('span', { text: '📍 ' + l.name })));
+      p.dataset.loc = l.id; p.style.setProperty('--fan-r', R0 + 'px');
+      p.style.left = l.mapPos.x * M.w + 'px'; p.style.top = l.mapPos.y * M.h + 'px';
+      p.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target === p) locInfo(l.id); });
+      p.addEventListener('mousedown', (e) => e.preventDefault()); // Mausklick setzt keinen Fokus (sonst bliebe der Fächer offen)
+      inner.append(p); pins.push(p);
+    }
     for (const c of board.characters) {
-      if (!c.mapPos) continue;
+      if (!c.mapPos || hidden.has(c.id)) continue;
       const p = el('div', { class: 'pin' + (focusChar === c.id ? ' focus' : '') + (c.dead ? ' dead' : ''), role: 'button', tabindex: 0, title: displayName(c), 'aria-label': displayName(c) },
         paintMany(el('span', { class: 'pin-dot' }, avatarContent(c)), colorsOf(c)), el('span', { class: 'pin-name' }, colorName(c)));
       p.dataset.char = c.id;
@@ -2372,16 +2603,35 @@
     }, {
       min: 0.02, max: 12,
       onDown(e) {
+        const lm = !placing && e.target.closest && e.target.closest('.loc-member');
+        if (lm) return { move() {}, up(ev, moved) { if (!moved) charInfo(lm.dataset.char); } };
+        if (e.target.classList && e.target.classList.contains('loc-fan')) return null; // freie Fläche im Fächer: Karte verschieben
+        const lp = !placing && e.target.closest && e.target.closest('.loc-pin');
+        if (lp) {
+          return { move() {}, up(ev, moved) {
+            if (moved) return;
+            // Touch: erstes Antippen fächert auf, zweites öffnet den Ort; Maus: Klick öffnet den Ort
+            if (e.pointerType !== 'mouse' && !lp.classList.contains('open')) { for (const x of inner.querySelectorAll('.loc-pin.open')) x.classList.remove('open'); lp.classList.add('open'); openLoc = lp.dataset.loc; return; }
+            locInfo(lp.dataset.loc);
+          } };
+        }
         const p = !placing && e.target.closest && e.target.closest('.pin');
         if (p) return { move() {}, up(ev, moved) { if (!moved) charInfo(p.dataset.char); } };
         return null;
       },
       onTap(e) {
+        if (!placing) { for (const x of inner.querySelectorAll('.loc-pin.open')) x.classList.remove('open'); } // aufgefächerten Ort schließen
         if (!placing || !canEdit()) return;
         const w = pz.toWorld(e.clientX, e.clientY);
         if (w.x < 0 || w.y < 0 || w.x > M.w || w.y > M.h) { toast('Bitte auf die Karte klicken.'); return; }
         const pos = { x: w.x / M.w, y: w.y / M.h };
         const pl = placing; placing = null;
+        if (pl.loc) { // Ort: Position festlegen und speichern
+          const dr = pl.loc; const old = dr.mapPos; dr.mapPos = pos;
+          saveLoc(dr).then(() => { openLoc = dr.id; renderBoard(); toast(`Ort „${dr.name}“ gespeichert.`); },
+            (e) => { dr.mapPos = old; toast(errMsg(e)); renderBoard(); locDialog(dr); });
+          return;
+        }
         if (pl.draft) { pl.draft.mapPos = pos; renderBoard(); charForm(pl.draft, pl.isNew); }
         else {
           const c = byId(pl.charId);
@@ -2400,16 +2650,17 @@
 
     const tools = [];
     if (placing) {
-      const who = placing.draft ? (placing.draft.name || 'den neuen Charakter') : (byId(placing.charId) || {}).name;
-      tools.push(el('div', { class: 'banner' }, el('span', { text: `Klicke auf die Karte, um „${who}“ zu platzieren.` }),
-        btn('Abbrechen', () => { const pl = placing; placing = null; renderBoard(); if (pl.draft) charForm(pl.draft, pl.isNew); }, 'small ghost')));
-    } else if (canEdit()) {
-      tools.push(el('label', { class: 'btn small' }, 'Kartenbild ändern', fileIn));
+      const who = placing.loc ? '📍 ' + placing.loc.name : placing.draft ? (placing.draft.name || 'den neuen Charakter') : (byId(placing.charId) || {}).name;
+      tools.push(el('div', { class: 'banner' + (placing.loc ? ' loc-place' : '') }, el('span', { text: placing.loc ? `Klicke auf die Karte, um den Ort „${placing.loc.name}“ zu platzieren.` : `Klicke auf die Karte, um „${who}“ zu platzieren.` }),
+        btn('Abbrechen', () => { const pl = placing; placing = null; renderBoard(); if (pl.draft) charForm(pl.draft, pl.isNew); if (pl.loc) locDialog(pl.loc); }, 'small ghost')));
+    } else {
+      if (canEdit()) tools.push(el('label', { class: 'btn small' }, 'Kartenbild ändern', fileIn));
+      if ((board.locations || []).length || canEdit()) tools.push(btn(`📍 Orte (${(board.locations || []).length})`, locList, 'small loc-list-btn'));
     }
     main.append(el('div', { class: 'toolbar' }, tools, el('div', { class: 'spacer' }), zoomButtons(pz, fit)), wrap);
 
     // Liste der noch nicht platzierten Charaktere
-    const unplaced = board.characters.filter((c) => !c.mapPos);
+    const unplaced = board.characters.filter((c) => !mapPosOf(c));
     if (canEdit() && !placing && unplaced.length) {
       wrap.append(el('div', { class: 'unplaced' }, el('h4', { text: 'Noch nicht auf der Karte' }),
         unplaced.map((c) => btn(c.name, () => { placing = { charId: c.id }; renderBoard(); }, 'small ghost'))));
@@ -2419,13 +2670,18 @@
 
     fit();
     const saved = mapT.get(board.id);
+    const centerOn = (mp) => { const r = pz.rect(); const k = clamp(pz.t.k * 4, pz.t.k, 3); pz.set({ x: r.width / 2 - mp.x * M.w * k, y: r.height / 2 - mp.y * M.h * k, k }); };
     if (focusChar) {
       const c = byId(focusChar); focusChar = null;
-      if (c && c.mapPos) {
-        const r = pz.rect(); const k = clamp(pz.t.k * 4, pz.t.k, 3);
-        pz.set({ x: r.width / 2 - c.mapPos.x * M.w * k, y: r.height / 2 - c.mapPos.y * M.h * k, k });
-      }
-    } else if (saved) pz.set(saved);
+      const l = c && locOf(c);
+      if (l && l.mapPos) { // Mitglied eines Ortes: Ort zeigen und auffächern
+        centerOn(l.mapPos);
+        const lp = inner.querySelector(`.loc-pin[data-loc="${l.id}"]`); if (lp) lp.classList.add('open');
+        const m = lp && lp.querySelector(`.loc-member[data-char="${c.id}"]`); if (m) m.classList.add('focus');
+      } else if (c && c.mapPos) centerOn(c.mapPos);
+    } else if (openLoc && openLocCenter && byLoc(openLoc) && byLoc(openLoc).mapPos) centerOn(byLoc(openLoc).mapPos);
+    else if (saved) pz.set(saved);
+    openLoc = null; openLocCenter = false;
   }
 
   // ---------- Ansicht: Tabelle ----------
@@ -2435,12 +2691,13 @@
     const linkCount = new Map();
     for (const l of board.links) { linkCount.set(l.a, (linkCount.get(l.a) || 0) + 1); linkCount.set(l.b, (linkCount.get(l.b) || 0) + 1); }
     const cols = [['bild', '', 'narrow'], ['name', 'Name', ''], ['faction', 'Fraktion', ''], ['short', 'Kurzbeschreibung', 'hide-sm'], ['place', 'Standort', 'hide-sm'], ['links', 'Verbindungen', 'hide-sm'], ['map', 'Karte', 'narrow hide-sm']];
-    const val = (c, k) => (k === 'links' ? linkCount.get(c.id) || 0 : k === 'map' ? (c.mapPos ? 1 : 0)
+    const placeText = (c) => [locOf(c) ? '📍 ' + locOf(c).name : '', c.place].filter(Boolean).join(' · ');
+    const val = (c, k) => (k === 'links' ? linkCount.get(c.id) || 0 : k === 'map' ? (mapPosOf(c) ? 1 : 0) : k === 'place' ? placeText(c)
       : k === 'faction' ? (factionsOf(c).map((f) => f.name).join(', ') || '\uffff') : (c[k] || ''));
     function fill() {
       const qy = fold(tableFilter.trim());
       const rows = board.characters
-        .filter((c) => !qy || [c.name, c.short, c.place, c.info, ...factionsOf(c).map((f) => f.name), c.dead ? 'verstorben tot' : ''].some((s) => fold(s).includes(qy)))
+        .filter((c) => !qy || [c.name, c.short, c.place, c.info, locOf(c) ? locOf(c).name : '', ...factionsOf(c).map((f) => f.name), c.dead ? 'verstorben tot' : ''].some((s) => fold(s).includes(qy)))
         .sort((a, b) => {
           const x = val(a, tableSort.key), y = val(b, tableSort.key);
           const r = typeof x === 'string' ? (x === y ? 0 : x === '\uffff' ? 1 : y === '\uffff' ? -1 : collator.compare(x, y)) : x - y;
@@ -2453,9 +2710,9 @@
           el('td', {}, el('strong', {}, colorName(c))),
           el('td', {}, fs.length ? el('div', { class: 'row tags-inline' }, fs.map(factionTag)) : el('span', { class: 'muted', text: '–' })),
           el('td', { class: 'clip hide-sm', text: c.short }),
-          el('td', { class: 'clip hide-sm', text: c.place }),
+          el('td', { class: 'clip hide-sm', text: placeText(c) }),
           el('td', { class: 'hide-sm', text: String(linkCount.get(c.id) || 0) }),
-          el('td', { class: 'narrow hide-sm', text: c.mapPos ? '✓' : '–' }));
+          el('td', { class: 'narrow hide-sm', text: mapPosOf(c) ? '✓' : '–' }));
         tr.addEventListener('keydown', (e) => { if (e.key === 'Enter') charInfo(c.id); });
         return tr;
       }));

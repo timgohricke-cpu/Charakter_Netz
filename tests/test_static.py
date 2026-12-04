@@ -71,6 +71,12 @@ check(f'Alle {len(tables)} von der App benutzten Tabellen stehen in schema.sql',
 bcols = re.search(r"const BOARD_COLS = '([^']+)'", app).group(1).split(',')
 bgrant = re.search(r'grant select \(([^)]+)\) on public\.boards to authenticated', schema)
 check('BOARD_COLS (app.js) sind in schema.sql lesbar freigegeben', bool(bgrant) and set(bcols) <= {x.strip() for x in bgrant.group(1).split(',')}, bcols)
+# Orte (seit 2.12): Höchstzahl je Board und Namenslänge in App und Datenbank gleich
+lmax = re.search(r'const LOC_MAX = (\d+);', app)
+check('Orte: Höchstzahl/Namenslänge app.js == schema.sql', bool(lmax)
+      and f"from public.locations where board_id = new.board_id) >= {lmax.group(1)}" in schema
+      and "name       text not null check (char_length(name) between 1 and 60 and btrim(name) <> '')" in schema
+      and "maxlength: 60, class: 'loc-name'" in app and "slice(0, 60).join(''), mapPos: unit(l.mapPos)" in app)
 # Notizzettel: Höchstzahl und Länge in App und Datenbank gleich
 nmax = re.search(r'const NOTE_MAX = (\d+), NOTE_LEN = (\d+);', app)
 check('Notizzettel: Höchstzahl/Länge app.js == schema.sql', bool(nmax)
