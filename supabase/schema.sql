@@ -130,6 +130,32 @@ create table if not exists public.character_notes (
 create index if not exists character_notes_board_idx on public.character_notes (board_id);
 create index if not exists character_notes_char_idx on public.character_notes (character_id);
 
+-- Orte (seit 2.12): örtliche Zusammenfassung von Charakteren. Auf der Weltkarte erscheinen die Mitglieder eines Ortes
+-- als ein Punkt an der Position des Ortes (überdeckt ihre eigene Kartenposition, die gespeichert bleibt).
+-- Jeder Charakter gehört zu höchstens einem Ort (characters.location_id); Ort und Charakter im selben Board.
+create table if not exists public.locations (
+  id         uuid primary key default gen_random_uuid(),
+  board_id   uuid not null references public.boards (id) on delete cascade,
+  name       text not null check (char_length(name) between 1 and 60 and btrim(name) <> ''),
+  map_x      double precision check (map_x is null or map_x between 0 and 1),
+  map_y      double precision check (map_y is null or map_y between 0 and 1),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  check ((map_x is null) = (map_y is null)),
+  unique (board_id, id)
+);
+create index if not exists locations_board_idx on public.locations (board_id);
+alter table public.characters add column if not exists location_id uuid;
+do $$
+begin
+  if not exists (select 1 from pg_constraint where conname = 'characters_location_fkey') then
+    -- Ort gelöscht -> Charaktere bleiben, nur ohne Ort
+    alter table public.characters add constraint characters_location_fkey foreign key (board_id, location_id)
+      references public.locations (board_id, id) on delete set null (location_id);
+  end if;
+end $$;
+create index if not exists characters_location_idx on public.characters (location_id);
+
 create table if not exists public.board_visits (
   user_id    uuid not null references public.profiles (id) on delete cascade,
   board_id   uuid not null references public.boards (id) on delete cascade,
@@ -270,6 +296,10 @@ begin
     if (select count(*) from public.character_notes where character_id = new.character_id) >= 4 then
       raise exception 'limit_notes';
     end if;
+  elsif tg_table_name = 'locations' then
+    if (select count(*) from public.locations where board_id = new.board_id) >= 500 then
+      raise exception 'limit_locations';
+    end if;
   end if;
   return new;
 end;
@@ -308,7 +338,7 @@ $$;
 do $$
 declare t text;
 begin
-  foreach t in array array['boards', 'characters', 'links', 'factions'] loop
+  foreach t in array array['boards', 'characters', 'links', 'factions', 'locations'] loop
     execute format('drop trigger if exists %1$s_touch on public.%1$s', t);
     execute format('create trigger %1$s_touch before update on public.%1$s for each row execute function public.touch_updated_at()', t);
     execute format('drop trigger if exists %1$s_limits on public.%1$s', t);
@@ -320,7 +350,7 @@ begin
     execute format('drop trigger if exists %1$s_limits on public.%1$s', t);
     execute format('create trigger %1$s_limits before insert on public.%1$s for each row execute function public.enforce_limits()', t);
   end loop;
-  foreach t in array array['characters', 'links', 'factions', 'character_factions', 'character_notes'] loop
+  foreach t in array array['characters', 'links', 'factions', 'character_factions', 'character_notes', 'locations'] loop
     execute format('drop trigger if exists %1$s_touch_board on public.%1$s', t);
     execute format('create trigger %1$s_touch_board after insert or update or delete on public.%1$s for each row execute function public.touch_board()', t);
   end loop;
@@ -373,17 +403,19 @@ alter table public.board_visits enable row level security;
 alter table public.factions     enable row level security;
 alter table public.character_factions enable row level security;
 alter table public.character_notes enable row level security;
+alter table public.locations    enable row level security;
 
 -- Nicht angemeldete Besucher bekommen überhaupt keinen Zugriff auf die Tabellen
-revoke all on public.profiles, public.boards, public.characters, public.links, public.board_visits, public.factions, public.character_factions, public.character_notes from anon;
-revoke all on public.profiles, public.boards, public.characters, public.links, public.board_visits, public.factions, public.character_factions, public.character_notes from authenticated;
+revoke all on public.profiles, public.boards, public.characters, public.links, public.board_visits, public.factions, public.character_factions, public.character_notes, public.locations from anon;
+revoke all on public.profiles, public.boards, public.characters, public.links, public.board_visits, public.factions, public.character_factions, public.character_notes, public.locations from authenticated;
 grant select on public.profiles to authenticated;
-grant select, insert, delete on public.characters, public.links, public.factions, public.character_factions to authenticated;
+grant select, insert, delete on public.characters, public.links, public.factions, public.character_factions, public.locations to authenticated;
 -- Ändern nur bei Inhaltsspalten (ID, Board und Zeitstempel bleiben unverändert)
-grant update (name, short, info, place, image_path, x, y, map_x, map_y, dead) on public.characters to authenticated;
+grant update (name, short, info, place, image_path, x, y, map_x, map_y, dead, location_id) on public.characters to authenticated;
 grant update (short, long) on public.links to authenticated;
 grant update (name, color) on public.factions to authenticated;
 grant update (position) on public.character_factions to authenticated;
+grant update (name, map_x, map_y) on public.locations to authenticated;
 -- Notizzettel: anheften und entfernen (nicht ändern); Verfasser/Zeitpunkt setzt der Server
 grant select, delete on public.character_notes to authenticated;
 grant insert (id, board_id, character_id, kind, body) on public.character_notes to authenticated;
@@ -428,12 +460,12 @@ drop policy if exists boards_delete on public.boards;
 create policy boards_delete on public.boards for delete to authenticated
   using (owner_id = auth.uid());
 
--- Charaktere, Verbindungen, Fraktionen und Notizzettel: lesen mit Leserecht,
+-- Charaktere, Verbindungen, Fraktionen, Notizzettel und Orte: lesen mit Leserecht,
 -- ändern als Ersteller oder Mitglied mit Bearbeitungsrecht (seit 2.11)
 do $$
 declare t text;
 begin
-  foreach t in array array['characters', 'links', 'factions', 'character_factions', 'character_notes'] loop
+  foreach t in array array['characters', 'links', 'factions', 'character_factions', 'character_notes', 'locations'] loop
     execute format('drop policy if exists %1$s_select on public.%1$s', t);
     execute format('create policy %1$s_select on public.%1$s for select to authenticated using (private.can_read_board(board_id))', t);
     execute format('drop policy if exists %1$s_insert on public.%1$s', t);
